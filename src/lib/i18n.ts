@@ -223,7 +223,7 @@ export const en = {
   "declineDialog.declineToSign": "Decline to sign",
   "declineDialog.declining": "Declining...",
   "declineDialog.description":
-    "The sender ({sender}) will be notified that you declined. This cannot be undone.",
+    "The sender ({sender}) will be notified that you declined. This ends the envelope for everyone and cannot be undone.",
   "declineDialog.reason": "Reason (optional)",
   "declineDialog.reasonPlaceholder": "I'd like to discuss some terms first...",
   "declineDialog.title": "Decline to sign?",
@@ -747,7 +747,7 @@ export const es: Partial<Record<SignerMessageKey, Message>> = {
   "declineDialog.declineToSign": "Rechazar la firma",
   "declineDialog.declining": "Rechazando...",
   "declineDialog.description":
-    "Se notificará al remitente ({sender}) que ha rechazado el documento. Esto no se puede deshacer.",
+    "Se notificará al remitente ({sender}) que ha rechazado el documento. Esto finaliza el sobre para todos y no se puede deshacer.",
   "declineDialog.reason": "Motivo (opcional)",
   "declineDialog.reasonPlaceholder":
     "Me gustaría comentar antes algunas condiciones...",

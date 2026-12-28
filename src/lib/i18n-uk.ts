@@ -234,7 +234,7 @@ export const uk: Partial<Record<SignerMessageKey, Message>> = {
   "declineDialog.declineToSign": "Відмовитися від підписання",
   "declineDialog.declining": "Відхилення...",
   "declineDialog.description":
-    "Відправника ({sender}) буде повідомлено про вашу відмову. Це не можна скасувати.",
+    "Відправника ({sender}) буде повідомлено про вашу відмову. Це завершує конверт для всіх і не може бути скасовано.",
   "declineDialog.reason": "Причина (необов’язково)",
   "declineDialog.reasonPlaceholder":
     "Спершу хотів(-ла) б обговорити деякі умови...",
