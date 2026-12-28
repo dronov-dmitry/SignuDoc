@@ -1849,15 +1849,17 @@ export async function verifySignerCheck(
         400,
         result.identityNotConfirmed
           ? { code: "account_identity_unconfirmed" }
-          : result.locked
-            ? {
-                code: "account_locked",
-                maxAttempts: MAX_SIGNING_PASSWORD_ATTEMPTS,
-              }
-            : {
-                code: "account_credentials_invalid",
-                attemptsLeft: result.attemptsLeft,
-              },
+          : result.signerNameMismatch
+            ? { code: "account_name_mismatch" }
+            : result.locked
+              ? {
+                  code: "account_locked",
+                  maxAttempts: MAX_SIGNING_PASSWORD_ATTEMPTS,
+                }
+              : {
+                  code: "account_credentials_invalid",
+                  attemptsLeft: result.attemptsLeft,
+                },
       );
     }
   } else if (parsed.method === "access_code") {
