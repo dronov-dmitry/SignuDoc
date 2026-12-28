@@ -511,6 +511,16 @@ export const en = {
   "verify.sendNewCode": "Send a new code",
   "verify.step": "Step {step} of {total}.",
   "verify.title": "Confirm it's you",
+  "email.sharedAddress":
+    "This link is for {name} only. Anyone else who shares this email address gets their own link.",
+  "email.sharedSubject": "For {name}: {subject}",
+  "email.accountLine": "You do not need a {product} account to {action}.",
+  "email.accountLinePart11":
+    "You will be asked for the email address and password of your own {product} account to {action}.",
+  "email.action.approve": "approve",
+  "email.action.sign": "sign",
+  "error.credentials.nameMismatch":
+    "This signing link was sent under a different name than your account's confirmed name. Part 11 signatures are made in the confirmed name, so this invitation cannot be signed. Ask the sender to void this envelope with a reason and send a new one in your confirmed name.",
 };
 
 export type SignerMessageKey = keyof typeof en;

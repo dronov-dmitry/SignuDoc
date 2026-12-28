@@ -4,14 +4,14 @@ import { connection } from "next/server";
 
 import { PublicDocumentShell } from "@/components/layout/public-document-shell";
 import { SIGNER_LANGUAGES, type SignerLocale, t } from "@/lib/i18n";
+import { STALE_DRAFT_RETENTION_DAYS } from "@/lib/retention";
 import { ServiceConfigurationError } from "@/lib/services/service-config";
 import {
   getSettings,
   resolveSettings,
   type ResolvedSettings,
 } from "@/lib/settings";
-import { STALE_DRAFT_RETENTION_DAYS } from "@/lib/retention";
-import { isHostedMode } from "@/lib/utils/env";
+import { resolveSignerPrivacyPage } from "@/lib/signer-privacy";
 
 async function loadSignerPrivacySettings(): Promise<ResolvedSettings> {
   try {
@@ -37,6 +37,7 @@ async function privacyLocale(props: PrivacyProps): Promise<SignerLocale> {
     ? (language as SignerLocale)
     : "en";
 }
+
 export async function generateMetadata(props: PrivacyProps): Promise<Metadata> {
   const locale = await privacyLocale(props);
 
@@ -49,25 +50,18 @@ export async function generateMetadata(props: PrivacyProps): Promise<Metadata> {
 export default async function SignerPrivacyPage(props: PrivacyProps) {
   await connection();
 
-  if (isHostedMode()) {
-    redirect("/privacy");
-  }
-
   const settings = await loadSignerPrivacySettings();
+  const resolved = resolveSignerPrivacyPage(settings);
 
-  if (settings.hosted) {
-    redirect("/privacy");
-  }
-
-  if (settings.privacyUrl) {
-    redirect(settings.privacyUrl);
+  if (resolved.kind === "redirect") {
+    redirect(resolved.destination);
   }
 
   const locale = await privacyLocale(props);
+  const { notice } = resolved;
   const organization =
     settings.organizationName?.trim() ||
     t(locale, "privacy.fallbackOrganization");
-  const contact = settings.supportAddress;
   const retention = settings.retentionDays
     ? t(locale, "privacy.retention.days", { days: settings.retentionDays })
     : t(locale, "privacy.retention.untilDeleted");
@@ -85,11 +79,11 @@ export default async function SignerPrivacyPage(props: PrivacyProps) {
         </h2>
         <p>
           {t(locale, "privacy.responsible.body", { organization })}{" "}
-          {contact ? (
+          {notice.contact ? (
             <>
               {t(locale, "privacy.responsible.contactLead")}{" "}
-              <a className="underline" href={`mailto:${contact}`}>
-                {contact}
+              <a className="underline" href={notice.contact.href}>
+                {notice.contact.address}
               </a>
               {t(locale, "privacy.responsible.contactTail")}
             </>
@@ -120,9 +114,9 @@ export default async function SignerPrivacyPage(props: PrivacyProps) {
 
       <section className="space-y-3">
         <h2 className="text-xl font-extrabold tracking-[-0.02em] text-(--fg)">
-          {t(locale, "privacy.recipients.heading")}
+          Who else handles it
         </h2>
-        <p>{t(locale, "privacy.recipients.body", { organization })}</p>
+        <p>{notice.processors}</p>
       </section>
 
       <section className="space-y-3">

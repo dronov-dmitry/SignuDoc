@@ -1,14 +1,16 @@
 "use client";
 
-import { DownloadIcon } from "lucide-react";
+import { ChevronDownIcon, DownloadIcon } from "lucide-react";
 import Image from "next/image";
 import {
   type PointerEvent as ReactPointerEvent,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type ReactNode,
 } from "react";
+import { flushSync } from "react-dom";
 
 import {
   PdfPageCanvas,
@@ -20,6 +22,11 @@ import {
   ChevronRightIcon,
 } from "@/components/layout/nav-items";
 import { PublicLegalFooter } from "@/components/layout/public-legal-links";
+import {
+  type DateFormat,
+  dateFormats,
+  formatSigningDate,
+} from "@/lib/signing-date";
 import {
   beginDocumentPanGesture,
   clampDocumentZoomLevel,
@@ -39,8 +46,14 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { FittedFieldText } from "@/components/ui/fitted-field-text";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
+import {
+  SignatureModeTabs,
+  type SignatureMode,
+  type SignatureModeTabsPrimitives,
+} from "@/components/signing/signature-mode-tabs";
 import { SigningStateScreen } from "@/components/signing/signing-state-screen";
 import {
   type SigningCurrentField,
@@ -48,24 +61,41 @@ import {
   type SigningVisibleField,
 } from "@/lib/schemas/signing";
 import { type SigningSubmission } from "@/lib/schemas/field";
-import { countAnswerableFields, isNumberEntry } from "@/lib/field-choices";
+import { MAX_DECLINE_REASON_LENGTH } from "@/lib/schemas/signer";
+import {
+  countAnswerableFields,
+  describeCheckboxGroupProblem,
+  describeSelectionRule,
+  isGroupedCheckbox,
+  isNumberEntry,
+  judgeCheckboxGroups,
+  NUMBER_ENTRY_MESSAGE,
+  selectionBounds,
+} from "@/lib/field-choices";
+import { typedSignatureFontFamily } from "@/app/fonts";
+import { type SignerLocale, t } from "@/lib/i18n";
 import { getInitials } from "@/lib/initials";
+import {
+  SignatureImageError,
+  signatureImageFromFile,
+} from "@/lib/signature-image";
 import { truncateToWholeCharacters } from "@/lib/text-truncate";
 import { postToEmbedParent } from "./embed-parent-message";
-import { dateLocale, type SignerLocale, t } from "@/lib/i18n";
 
-const typedSignatureFont =
-  '"Snell Roundhand", "Brush Script MT", "Segoe Script", cursive';
+const typedSignatureFont = typedSignatureFontFamily;
 
 type SignatureEntry = {
   imageDataUrl?: string | null;
+  /** Where an image came from; all of them are submitted as drawn. */
+  imageSource?: "drawn" | "saved" | "uploaded";
   inputMethod: "drawn" | "typed";
+  remember?: boolean;
   value: string;
 };
 
 type SignatureModalState = {
   fieldId: string;
-  mode: "drawn" | "typed";
+  mode: SignatureMode;
   type: "initials" | "signature";
 };
 
@@ -81,6 +111,10 @@ type PositionedSigningField = {
   width: string;
 };
 
+const defaultSubmitErrorMessage =
+  "We couldn't finish signing right now. Reload the page or request a fresh signing link from the sender.";
+const defaultDeclineErrorMessage =
+  "We couldn't record your decline right now. Reload the page or request a fresh signing link from the sender.";
 /** What a signer sees once their decline is recorded. */
 export const declinedConfirmation = {
   description:
@@ -118,15 +152,8 @@ function shouldShowInlineFieldLabel(
   );
 }
 
-function shouldShowInlineFieldValue(
-  field: Pick<SigningCurrentField | SigningVisibleField, "height" | "width">,
-) {
-  return field.width >= 0.08 && field.height >= 0.03;
-}
-
 function getCanvasFieldLabel(
   field: Pick<SigningCurrentField | SigningVisibleField, "label" | "type">,
-  locale: SignerLocale,
 ) {
   if (field.label?.trim()) {
     return field.label;
@@ -134,25 +161,25 @@ function getCanvasFieldLabel(
 
   switch (field.type) {
     case "signature":
-      return t(locale, "field.canvas.signature");
+      return "Sign";
     case "initials":
-      return t(locale, "field.canvas.initials");
+      return "Initial";
     case "date":
-      return t(locale, "field.canvas.date");
+      return "Date";
     case "name":
-      return t(locale, "field.canvas.name");
+      return "Name";
     case "text":
-      return t(locale, "field.canvas.text");
+      return "Text";
     case "checkbox":
-      return t(locale, "field.canvas.checkbox");
+      return "Checkbox";
     case "number":
-      return t(locale, "field.canvas.number");
+      return "Number";
     case "dropdown":
-      return t(locale, "field.canvas.dropdown");
+      return "Choose";
     case "radio":
-      return t(locale, "field.canvas.radio");
+      return "Option";
     default:
-      return t(locale, "field.canvas.fallback");
+      return "Field";
   }
 }
 
@@ -168,7 +195,6 @@ function getSignatureFieldType(
 
 function getFieldLabel(
   field: Pick<SigningCurrentField, "label" | "type">,
-  locale: SignerLocale,
 ): string {
   if (field.label?.trim()) {
     return field.label;
@@ -176,25 +202,25 @@ function getFieldLabel(
 
   switch (field.type) {
     case "signature":
-      return t(locale, "field.label.signature");
+      return "Sign here";
     case "initials":
-      return t(locale, "field.label.initials");
+      return "Initial here";
     case "date":
-      return t(locale, "field.label.date");
+      return "Date";
     case "name":
-      return t(locale, "field.label.name");
+      return "Name";
     case "text":
-      return t(locale, "field.label.text");
+      return "Enter text";
     case "checkbox":
-      return t(locale, "field.label.checkbox");
+      return "Checkbox";
     case "number":
-      return t(locale, "field.label.number");
+      return "Enter a number";
     case "dropdown":
-      return t(locale, "field.label.dropdown");
+      return "Choose one";
     case "radio":
-      return t(locale, "field.label.radio");
+      return "Option";
     default:
-      return t(locale, "field.label.fallback");
+      return "Field";
   }
 }
 
@@ -218,6 +244,56 @@ function getRadioGroup(
       (other.id === field.id ||
         (field.groupId !== undefined && other.groupId === field.groupId)),
   );
+}
+
+/** The checkboxes that are answered together with this one. */
+function getCheckboxGroup(
+  field: SigningCurrentField,
+  fields: readonly SigningCurrentField[],
+) {
+  return fields.filter(
+    (other) =>
+      other.type === "checkbox" &&
+      (other.id === field.id ||
+        (field.groupId !== undefined && other.groupId === field.groupId)),
+  );
+}
+
+/**
+ * How many boxes of this checkbox's group are ticked, and how few and how
+ * many its rule allows.
+ */
+function getCheckboxGroupState(
+  field: SigningCurrentField,
+  fields: readonly SigningCurrentField[],
+  checkboxValues: Record<string, boolean>,
+) {
+  const group = getCheckboxGroup(field, fields);
+  const ticked = group.filter((box) => checkboxValues[box.id]).length;
+
+  return {
+    ...selectionBounds(
+      field.selectionRule ?? "at_least",
+      field.selectionCount,
+      group.length,
+    ),
+    ticked,
+  };
+}
+
+/** A grouped checkbox whose group has more boxes ticked than its rule allows. */
+function isOverfilledCheckbox(
+  field: SigningCurrentField,
+  fields: readonly SigningCurrentField[],
+  checkboxValues: Record<string, boolean>,
+) {
+  if (!isGroupedCheckbox(field)) {
+    return false;
+  }
+
+  const { max, ticked } = getCheckboxGroupState(field, fields, checkboxValues);
+
+  return ticked > max;
 }
 
 function withoutKey(record: Record<string, number>, key: string) {
@@ -246,28 +322,34 @@ function hasInvalidNumber(
   return field.type === "number" && value.length > 0 && !isNumberEntry(value);
 }
 
-function getSummaryLabel(field: SigningCurrentField, locale: SignerLocale) {
+// Typed answers are checked against their box on the document while the
+// signer types, the same way signing checks them when they finish.
+function isTypedAnswerField(field: SigningCurrentField): boolean {
+  return field.type === "text" || field.type === "number";
+}
+
+function getSummaryLabel(field: SigningCurrentField) {
   switch (field.type) {
     case "signature":
-      return t(locale, "field.summary.signature");
+      return "Signature";
     case "initials":
-      return t(locale, "field.summary.initials");
+      return "Initials";
     case "date":
-      return t(locale, "field.summary.date");
+      return "Date";
     case "name":
-      return t(locale, "field.summary.name");
+      return "Name";
     case "text":
-      return t(locale, "field.summary.text");
+      return "Text input";
     case "checkbox":
-      return t(locale, "field.summary.checkbox");
+      return isGroupedCheckbox(field) ? "Checkboxes" : "Checkbox";
     case "number":
-      return t(locale, "field.summary.number");
+      return "Number";
     case "dropdown":
-      return t(locale, "field.summary.dropdown");
+      return "Dropdown";
     case "radio":
-      return t(locale, "field.summary.radio");
+      return "Choice";
     default:
-      return t(locale, "field.summary.fallback");
+      return "Field";
   }
 }
 
@@ -284,6 +366,11 @@ function isActionSummaryField(field: SigningCurrentField) {
     return true;
   }
 
+  // A checkbox group is listed whatever its rule, so the signer sees it.
+  if (isGroupedCheckbox(field)) {
+    return true;
+  }
+
   if (field.type === "checkbox" || field.type === "radio") {
     return field.required;
   }
@@ -296,19 +383,17 @@ function getCompletionValue(
   fields: readonly SigningCurrentField[],
   {
     checkboxValues,
-    localDateLabel,
-    locale,
+    localDateLabels,
     signatureValues,
     signerName,
     textValues,
   }: EnteredValues & {
-    localDateLabel: string;
-    locale: SignerLocale;
+    localDateLabels: Record<DateFormat, string>;
     signerName: string;
   },
 ) {
   if (field.type === "signature" || field.type === "initials") {
-    return signatureValues[field.id]?.value ?? t(locale, "live.tapToSign");
+    return signatureValues[field.id]?.value ?? "Tap to sign";
   }
 
   if (field.type === "name") {
@@ -316,23 +401,36 @@ function getCompletionValue(
   }
 
   if (field.type === "text") {
-    return textValues[field.id]?.trim() || t(locale, "live.enterText");
+    return textValues[field.id]?.trim() || "Enter text";
   }
 
   if (field.type === "number") {
     return hasInvalidNumber(field, textValues)
-      ? t(locale, "live.notANumber")
-      : textValues[field.id]?.trim() || t(locale, "live.enterANumber");
+      ? "Not a number"
+      : textValues[field.id]?.trim() || "Enter a number";
   }
 
   if (field.type === "dropdown") {
-    return textValues[field.id]?.trim() || t(locale, "live.chooseOne");
+    return textValues[field.id]?.trim() || "Choose one";
+  }
+
+  if (isGroupedCheckbox(field)) {
+    const { ticked } = getCheckboxGroupState(field, fields, checkboxValues);
+
+    return `${describeSelectionRule(
+      field.selectionRule ?? "at_least",
+      field.selectionCount,
+    )} · ${String(ticked)} ticked`;
   }
 
   if (field.type === "checkbox") {
+    // Only required checkboxes are listed, so an unticked one is still to
+    // do (issue #214).
     return checkboxValues[field.id]
-      ? t(locale, "live.checked")
-      : t(locale, "live.optional");
+      ? "Checked"
+      : field.required
+        ? "Tick the box"
+        : "Optional";
   }
 
   if (field.type === "radio") {
@@ -340,10 +438,10 @@ function getCompletionValue(
       (button) => checkboxValues[button.id],
     );
 
-    return chosen ? getFieldLabel(chosen, locale) : t(locale, "live.chooseOne");
+    return chosen ? getFieldLabel(chosen) : "Choose one";
   }
 
-  return localDateLabel;
+  return localDateLabels[field.dateFormat ?? "date"];
 }
 
 function isFieldComplete(
@@ -371,6 +469,16 @@ function isFieldComplete(
     return (textValues[field.id] ?? "").trim().length > 0;
   }
 
+  if (isGroupedCheckbox(field)) {
+    const { max, min, ticked } = getCheckboxGroupState(
+      field,
+      fields,
+      checkboxValues,
+    );
+
+    return ticked >= min && ticked <= max;
+  }
+
   if (field.type === "checkbox") {
     if (!field.required) {
       return true;
@@ -393,17 +501,12 @@ function isFieldComplete(
   return true;
 }
 
-function getVisibleFieldValue(
-  field: SigningVisibleField,
-  locale: SignerLocale,
-) {
+function getVisibleFieldValue(field: SigningVisibleField) {
   if (field.type === "checkbox" || field.type === "radio") {
-    return field.checked
-      ? t(locale, "live.checked")
-      : t(locale, "live.unchecked");
+    return field.checked ? "Checked" : "Unchecked";
   }
 
-  return field.value?.trim() || getFieldLabel(field, locale);
+  return field.value?.trim() || getFieldLabel(field);
 }
 
 function buildSigningSubmissionPayload(
@@ -466,9 +569,17 @@ function buildSigningSubmissionPayload(
     }
   }
 
+  const remembered = record.currentSignerFields.find(
+    (field) =>
+      field.type === "signature" &&
+      signatureValues[field.id]?.remember &&
+      signatureValues[field.id]?.imageDataUrl,
+  );
+
   return {
     clientTimezoneOffsetMinutes: new Date().getTimezoneOffset(),
     fields,
+    ...(remembered ? { rememberSignatureFieldId: remembered.id } : {}),
   };
 }
 
@@ -483,9 +594,7 @@ function describeProviderProblem(
 ): string {
   switch (problem) {
     case "cancelled":
-      return t(locale, "providerProblem.cancelled", {
-        provider: providerName,
-      });
+      return t(locale, "providerProblem.cancelled", { provider: providerName });
     case "expired":
       return t(locale, "providerProblem.expired");
     case "name":
@@ -495,18 +604,28 @@ function describeProviderProblem(
   }
 }
 
+function entryMode(entry: SignatureEntry | null | undefined) {
+  return entry ? (entry.imageSource ?? entry.inputMethod) : null;
+}
+
 export function SigningLiveShell({
   embedOrigin = null,
   locale = "en",
   record,
+  savedSignature: initialSavedSignature = null,
   signatureProblem = null,
+  canRememberSignature = false,
 }: {
   /** The site framing an embedded signing page, told when it is done. */
   embedOrigin?: string | null;
+  /** The signer's language, fixed when sent. */
   locale?: SignerLocale;
   record: SigningPayload;
+  savedSignature?: string | null;
   signatureProblem?: ProviderSignatureProblem | null;
+  canRememberSignature?: boolean;
 }) {
+  const savedSignature = initialSavedSignature;
   const [hasDeclined, setHasDeclined] = useState(false);
   const [activePage, setActivePage] = useState(
     record.currentSignerFields[0]?.page ??
@@ -540,6 +659,12 @@ export function SigningLiveShell({
   // An approver reviews the document and approves or rejects it. They have
   // no fields, and Finish and Decline become Approve and Reject.
   const isApprover = record.signer.role === "approver";
+  const needsConsent = consentedAt === null;
+  // The install chose to ask in the Finish dialog. Approvers, Part 11 and
+  // certificate signatures still agree before the document opens.
+  const consentAtFinish =
+    record.disclosure.atFinish && !isApprover && !part11 && !providerSignature;
+  const needsConsentAtFinish = needsConsent && consentAtFinish;
   const isReauthReady =
     part11 === null ||
     (isMeaningConfirmed &&
@@ -569,13 +694,33 @@ export function SigningLiveShell({
   const latestTextValuesRef = useRef(textValues);
   const [drawnSignatureVersion, setDrawnSignatureVersion] = useState(0);
   const [zoomLevel, setZoomLevel] = useState(DEFAULT_DOCUMENT_ZOOM_LEVEL);
-  const [localDateLabel] = useState(() =>
-    new Intl.DateTimeFormat(dateLocale(locale), {
-      day: "numeric",
-      month: "long",
-      year: "numeric",
-    }).format(new Date()),
+  // What each kind of date field will stamp. A time is kept current while
+  // the signer reads; the stamp itself is the moment they finish.
+  const [signingNow, setSigningNow] = useState(() => Date.now());
+  const showsTime = record.currentSignerFields.some(
+    (field) => field.type === "date" && (field.dateFormat ?? "date") !== "date",
   );
+  const localDateLabels = Object.fromEntries(
+    dateFormats.map((format) => [
+      format,
+      formatSigningDate(
+        signingNow,
+        new Date(signingNow).getTimezoneOffset(),
+        format,
+        locale,
+      ),
+    ]),
+  ) as Record<DateFormat, string>;
+
+  useEffect(() => {
+    if (!showsTime) {
+      return;
+    }
+
+    const timer = window.setInterval(() => setSigningNow(Date.now()), 15_000);
+
+    return () => window.clearInterval(timer);
+  }, [showsTime]);
   const paperGridRef = useRef<HTMLDivElement | null>(null);
   const documentPanGestureRef = useRef<DocumentPanGesture | null>(null);
 
@@ -635,22 +780,26 @@ export function SigningLiveShell({
       window.removeEventListener("pageshow", askAgainOnReturn);
     };
   }, [hasUnsubmittedEntries]);
-  // A group of radio buttons is one question: it is listed and counted once.
-  const seenRadioGroups = new Set<string>();
+  // A group of radio buttons or of checkboxes is one question: it is listed
+  // and counted once.
+  const seenGroups = new Set<string>();
   const actionSummaryFields = record.currentSignerFields.filter((field) => {
     if (!isActionSummaryField(field)) {
       return false;
     }
 
-    if (field.type !== "radio" || field.groupId === undefined) {
+    if (
+      (field.type !== "radio" && field.type !== "checkbox") ||
+      field.groupId === undefined
+    ) {
       return true;
     }
 
-    if (seenRadioGroups.has(field.groupId)) {
+    if (seenGroups.has(field.groupId)) {
       return false;
     }
 
-    seenRadioGroups.add(field.groupId);
+    seenGroups.add(field.groupId);
 
     return true;
   });
@@ -666,15 +815,26 @@ export function SigningLiveShell({
     hasInvalidNumber(field, textValues),
   ).length;
   const tooLongFields = record.currentSignerFields.filter(
-    (field) => field.type === "text" && tooLongAnswers[field.id] !== undefined,
+    (field) =>
+      isTypedAnswerField(field) && tooLongAnswers[field.id] !== undefined,
   );
+  // A checkbox group with more boxes ticked than its rule allows. Too few
+  // ticked in a required group is counted with the remaining fields.
+  const checkboxGroupProblem = judgeCheckboxGroups(
+    record.currentSignerFields,
+    (field) => Boolean(checkboxValues[field.id]),
+  );
+  const overfilledCheckboxGroup =
+    checkboxGroupProblem?.kind === "too_many" ? checkboxGroupProblem : null;
   const canFinish =
     remainingFields === 0 &&
     invalidNumberCount === 0 &&
-    tooLongFields.length === 0;
+    tooLongFields.length === 0 &&
+    checkboxGroupProblem === null;
   const isInvalidEntry = (field: SigningCurrentField) =>
     hasInvalidNumber(field, textValues) ||
-    (field.type === "text" && tooLongAnswers[field.id] !== undefined);
+    (isTypedAnswerField(field) && tooLongAnswers[field.id] !== undefined) ||
+    isOverfilledCheckbox(field, record.currentSignerFields, checkboxValues);
   const requiredFieldCount = countAnswerableFields(
     record.currentSignerFields,
     (field) => field.required,
@@ -692,7 +852,7 @@ export function SigningLiveShell({
 
     const changed = record.currentSignerFields.filter(
       (field) =>
-        field.type === "text" &&
+        isTypedAnswerField(field) &&
         (textValues[field.id] ?? "").trim() !==
           (checkedAnswersRef.current[field.id] ?? ""),
     );
@@ -799,7 +959,8 @@ export function SigningLiveShell({
     if (!existingFieldEntry && reusableEntry) {
       setSignatureValues((current) => ({
         ...current,
-        [field.id]: reusableEntry,
+        // The field it came from already carries any choice to save it.
+        [field.id]: { ...reusableEntry, remember: false },
       }));
       return;
     }
@@ -807,15 +968,19 @@ export function SigningLiveShell({
     setSignatureModal({
       fieldId: field.id,
       mode:
-        existingFieldEntry?.inputMethod ??
-        reusableEntry?.inputMethod ??
-        "typed",
+        entryMode(existingFieldEntry ?? reusableEntry) ??
+        (savedSignature && fieldType === "signature" ? "saved" : "typed"),
       type: fieldType,
     });
   }
 
   async function handleFinishSigning() {
-    if (!canFinish || isSubmitting || !isReauthReady) {
+    if (
+      !canFinish ||
+      isSubmitting ||
+      !isReauthReady ||
+      (needsConsentAtFinish && !isConsentChecked)
+    ) {
       return;
     }
 
@@ -823,6 +988,11 @@ export function SigningLiveShell({
     setSubmitError(null);
 
     try {
+      if (needsConsentAtFinish && !(await handleConsent())) {
+        setIsSubmitting(false);
+        return;
+      }
+
       const response = await fetch(
         isApprover && record.approveUrl
           ? record.approveUrl
@@ -866,7 +1036,7 @@ export function SigningLiveShell({
           return;
         }
 
-        setSubmitError(payload?.error ?? t(locale, "live.defaultSubmitError"));
+        setSubmitError(payload?.error ?? defaultSubmitErrorMessage);
         setReauthPassword("");
         setIsSubmitting(false);
         return;
@@ -874,7 +1044,7 @@ export function SigningLiveShell({
 
       if (providerSignature && !isApprover) {
         if (!payload?.redirectUrl) {
-          setSubmitError(t(locale, "live.defaultSubmitError"));
+          setSubmitError(defaultSubmitErrorMessage);
           setIsSubmitting(false);
           return;
         }
@@ -897,7 +1067,7 @@ export function SigningLiveShell({
       leavingOnPurposeRef.current = true;
       window.location.assign(payload?.redirectPath ?? fallbackRedirectPath);
     } catch {
-      setSubmitError(t(locale, "live.defaultSubmitError"));
+      setSubmitError(defaultSubmitErrorMessage);
       setIsSubmitting(false);
     }
   }
@@ -908,10 +1078,7 @@ export function SigningLiveShell({
 
     try {
       const response = await fetch(record.consentUrl, {
-        body: JSON.stringify({
-          disclosureVersion: record.disclosure.version,
-          language: record.locale,
-        }),
+        body: JSON.stringify({ disclosureVersion: record.disclosure.version }),
         headers: { "content-type": "application/json" },
         method: "POST",
       });
@@ -922,12 +1089,14 @@ export function SigningLiveShell({
 
       if (!response.ok || typeof payload?.consentedAt !== "number") {
         setConsentError(payload?.error ?? t(locale, "consentDialog.saveError"));
-        return;
+        return false;
       }
 
       setConsentedAt(payload.consentedAt);
+      return true;
     } catch {
       setConsentError(t(locale, "consentDialog.saveError"));
+      return false;
     } finally {
       setIsSavingConsent(false);
     }
@@ -963,9 +1132,7 @@ export function SigningLiveShell({
           return;
         }
 
-        setDeclineError(
-          payload?.error ?? t(locale, "live.defaultDeclineError"),
-        );
+        setDeclineError(payload?.error ?? defaultDeclineErrorMessage);
         setIsDeclining(false);
         return;
       }
@@ -983,7 +1150,7 @@ export function SigningLiveShell({
       // recorded (issue #55).
       setHasDeclined(true);
     } catch {
-      setDeclineError(t(locale, "live.defaultDeclineError"));
+      setDeclineError(defaultDeclineErrorMessage);
       setIsDeclining(false);
     }
   }
@@ -993,7 +1160,7 @@ export function SigningLiveShell({
       event,
       scrollContainer: paperGridRef.current,
       shouldIgnoreTarget: (target) =>
-        Boolean(target.closest("[data-signing-field='true']")),
+        Boolean(target.closest("[data-signing-field='true'], [role='dialog']")),
       zoomLevel,
     });
   }
@@ -1021,26 +1188,64 @@ export function SigningLiveShell({
   }
 
   if (hasDeclined) {
+    const confirmation = isApprover
+      ? rejectedConfirmation
+      : declinedConfirmation;
+
     return (
       <SigningStateScreen
-        locale={locale}
-        description={t(
-          locale,
-          isApprover
-            ? "approval.rejected.description"
-            : "live.declineConfirm.description",
-        )}
+        description={confirmation.description}
         focusHeading
-        title={t(
-          locale,
-          isApprover ? "approval.rejected.title" : "live.declineConfirm.title",
-        )}
+        title={confirmation.title}
       />
     );
   }
 
+  const disclosureConsent = needsConsent ? (
+    <>
+      <div
+        aria-label="Electronic records and signatures disclosure"
+        className="well max-h-[45vh] space-y-4 overflow-y-auto px-4 py-4 text-sm leading-6 text-(--secondary) sm:px-5"
+        role="region"
+        tabIndex={0}
+      >
+        {record.disclosure.sections.map((section, index) => (
+          <section key={`${index}-${section.heading}`}>
+            {section.heading ? (
+              <h3 className="font-bold text-(--fg)">{section.heading}</h3>
+            ) : null}
+            <p
+              className={
+                section.heading
+                  ? "mt-1 whitespace-pre-line"
+                  : "whitespace-pre-line"
+              }
+            >
+              {section.text}
+            </p>
+          </section>
+        ))}
+      </div>
+      <label className="flex items-start gap-3 text-sm leading-6 text-(--fg)">
+        <Checkbox
+          aria-label={t(locale, "consentDialog.checkboxAria")}
+          checked={isConsentChecked}
+          className="mt-1"
+          disabled={isSavingConsent}
+          onCheckedChange={(checked) => setIsConsentChecked(checked === true)}
+        />
+        <span>{record.disclosure.statement}</span>
+      </label>
+      {consentError ? (
+        <div className="notice notice-danger" role="alert">
+          {consentError}
+        </div>
+      ) : null}
+    </>
+  ) : null;
+
   return (
-    <div lang={locale} className="flex min-h-screen flex-col">
+    <div className="flex min-h-screen flex-col">
       <header className="sticky top-0 z-20 bg-[rgba(243,244,248,0.88)] backdrop-blur-md">
         <div className="mx-auto flex w-full max-w-[1320px] items-center justify-between gap-4 px-4 py-3 sm:px-6 sm:py-4">
           <div className="flex min-w-0 items-center gap-5">
@@ -1050,7 +1255,7 @@ export function SigningLiveShell({
                 {record.envelopeTitle}
               </p>
               <p className="mt-0.5 truncate text-[0.8125rem] text-(--tertiary)">
-                {t(locale, "live.fromSender", { sender: record.senderName })}
+                From {record.senderName}
               </p>
             </div>
           </div>
@@ -1074,7 +1279,7 @@ export function SigningLiveShell({
               }}
               variant="secondary"
             >
-              {t(locale, isApprover ? "approval.reject" : "live.decline")}
+              {isApprover ? "Reject" : "Decline"}
             </ShellButton>
           </div>
         </div>
@@ -1083,10 +1288,9 @@ export function SigningLiveShell({
       <main className="mx-auto flex w-full max-w-[1320px] flex-1 flex-col gap-5 px-4 pb-8 pt-1 sm:px-6">
         {isApprover ? (
           <div className="notice notice-accent" role="status">
-            {t(locale, "approval.intro", {
-              sender: record.senderName,
-              title: record.envelopeTitle,
-            })}
+            {record.senderName} asks you to review &ldquo;{record.envelopeTitle}
+            &rdquo; and approve or reject it. You have nothing to fill in, and
+            nothing of yours is added to the document.
           </div>
         ) : null}
         {signatureProblem && providerSignature ? (
@@ -1121,7 +1325,7 @@ export function SigningLiveShell({
 
                 <div className="flex items-center justify-center gap-3">
                   <button
-                    aria-label={t(locale, "live.previousPage")}
+                    aria-label="Previous page"
                     className="btn-quiet size-10 px-0"
                     disabled={activePage === 1}
                     onClick={() =>
@@ -1134,14 +1338,11 @@ export function SigningLiveShell({
                   <div className="min-w-[7.5rem] text-center">
                     <p className="sr-only">{t(locale, "live.documentPage")}</p>
                     <p className="text-sm font-bold text-(--fg)">
-                      {t(locale, "live.pageOf", {
-                        count: record.pageCount,
-                        page: activePage,
-                      })}
+                      {`Page ${activePage} of ${record.pageCount}`}
                     </p>
                   </div>
                   <button
-                    aria-label={t(locale, "live.nextPage")}
+                    aria-label="Next page"
                     className="btn-quiet size-10 px-0"
                     disabled={activePage === record.pageCount}
                     onClick={() =>
@@ -1163,8 +1364,8 @@ export function SigningLiveShell({
                       pageCurrentFields.length === 0 &&
                       pageVisibleFields.length === 0
                     }
-                    locale={locale}
                     remainingFields={remainingFields}
+                    locale={locale}
                   />
                 </div>
               </div>
@@ -1214,11 +1415,7 @@ export function SigningLiveShell({
 
                       {isDocumentReady
                         ? pageVisibleFields.map((field) => (
-                            <VisibleFieldStamp
-                              field={field}
-                              key={field.id}
-                              locale={locale}
-                            />
+                            <VisibleFieldStamp field={field} key={field.id} />
                           ))
                         : null}
 
@@ -1228,7 +1425,7 @@ export function SigningLiveShell({
                               checkboxValue={Boolean(checkboxValues[field.id])}
                               field={field}
                               key={field.id}
-                              localDateLabel={localDateLabel}
+                              localDateLabels={localDateLabels}
                               isInvalid={isInvalidEntry(field)}
                               tooLongMessage={
                                 tooLongAnswers[field.id] !== undefined
@@ -1237,7 +1434,6 @@ export function SigningLiveShell({
                                     )
                                   : null
                               }
-                              locale={locale}
                               signerName={record.signer.name}
                               onCheckboxChange={(checked) => {
                                 setSubmitError(null);
@@ -1288,7 +1484,7 @@ export function SigningLiveShell({
           <aside className="min-w-0 space-y-4 xl:sticky xl:top-[5.25rem] xl:self-start">
             <section className="panel rounded-[1.25rem] p-5">
               <p className="section-eyebrow">
-                {t(locale, isApprover ? "approval.role" : "live.currentSigner")}
+                {isApprover ? "Approver" : "Current signer"}
               </p>
               <div className="mt-3 flex items-center gap-3">
                 <span className="inline-flex size-11 shrink-0 items-center justify-center rounded-full bg-(--accent-soft) text-[0.9375rem] font-bold text-(--accent-ink)">
@@ -1311,16 +1507,24 @@ export function SigningLiveShell({
                 <p className="mt-1.5 text-[0.9375rem] font-bold text-(--fg)">
                   {remainingFields === 0
                     ? t(locale, "live.allComplete")
-                    : t(locale, "live.remaining", { count: remainingFields })}
+                    : `${remainingFields} required field${remainingFields === 1 ? "" : "s"} remaining`}
                 </p>
                 {invalidNumberCount > 0 ? (
                   <p
                     className="mt-1.5 text-[0.8125rem] font-semibold leading-5 text-(--danger)"
                     role="alert"
                   >
-                    {t(locale, "live.numberWarning", {
-                      message: t(locale, "error.numberEntry"),
-                    })}
+                    A number field marked in red does not hold a number.{" "}
+                    {NUMBER_ENTRY_MESSAGE}
+                  </p>
+                ) : null}
+                {overfilledCheckboxGroup ? (
+                  <p
+                    className="mt-1.5 text-[0.8125rem] font-semibold leading-5 text-(--danger)"
+                    role="alert"
+                  >
+                    Too many boxes are ticked in a checkbox group marked in red.{" "}
+                    {describeCheckboxGroupProblem(overfilledCheckboxGroup)}
                   </p>
                 ) : null}
                 {tooLongFields.map((field) => (
@@ -1329,9 +1533,10 @@ export function SigningLiveShell({
                     key={field.id}
                     role="alert"
                   >
-                    A text box on page {field.page} is full: shorten your answer
-                    to {tooLongAnswers[field.id]} characters or fewer so all of
-                    it fits on the document.
+                    A {field.type === "number" ? "number" : "text"} box on page{" "}
+                    {field.page} is full: shorten your answer to{" "}
+                    {tooLongAnswers[field.id]} characters or fewer so all of it
+                    fits on the document.
                   </p>
                 ))}
                 <div
@@ -1346,7 +1551,8 @@ export function SigningLiveShell({
                   />
                 </div>
                 <p className="mt-3 text-[0.8125rem] leading-5 text-(--secondary)">
-                  {t(locale, "live.lockedFieldsNote")}
+                  Previous signer values stay visible but locked. Only your
+                  assigned fields are interactive.
                 </p>
               </div>
 
@@ -1359,7 +1565,7 @@ export function SigningLiveShell({
                     setIsFinishDialogOpen(true);
                   }}
                 >
-                  {t(locale, isApprover ? "approval.approve" : "live.finish")}
+                  {isApprover ? "Approve" : "Finish"}
                 </ShellButton>
               </div>
             </section>
@@ -1386,18 +1592,13 @@ export function SigningLiveShell({
                     )}
                     isInvalid={isInvalidEntry(field)}
                     key={field.id}
-                    label={t(locale, "live.fieldOnPage", {
-                      label: getSummaryLabel(field, locale),
-                      page: field.page,
-                    })}
-                    locale={locale}
+                    label={`${getSummaryLabel(field)} · Page ${field.page}`}
                     value={getCompletionValue(
                       field,
                       record.currentSignerFields,
                       {
                         ...enteredValues,
-                        localDateLabel,
-                        locale,
+                        localDateLabels,
                         signerName: record.signer.name,
                       },
                     )}
@@ -1409,7 +1610,7 @@ export function SigningLiveShell({
         </section>
       </main>
 
-      <PublicLegalFooter locale={locale} />
+      <PublicLegalFooter />
 
       {signatureModal ? (
         <SignatureModal
@@ -1427,7 +1628,16 @@ export function SigningLiveShell({
               [signatureModal.type]: entry,
             }));
             setSignatureValues((current) => ({
-              ...current,
+              // One signature is kept per document: the one last chosen to
+              // save, so ticking Save here clears it on the other fields.
+              ...(entry.remember
+                ? Object.fromEntries(
+                    Object.entries(current).map(([id, value]) => [
+                      id,
+                      value.remember ? { ...value, remember: false } : value,
+                    ]),
+                  )
+                : current),
               [signatureModal.fieldId]: entry,
             }));
             setSubmitError(null);
@@ -1447,25 +1657,25 @@ export function SigningLiveShell({
                 : null,
             )
           }
+          savedSignature={savedSignature}
           signatureMode={signatureModal.mode}
+          canRememberSignature={canRememberSignature}
           signerName={record.signer.name}
         />
       ) : null}
 
       {isFinishDialogOpen ? (
         <DialogFrame
-          locale={locale}
-          description={t(
-            locale,
+          description={
             isApprover
-              ? "approval.finish.description"
-              : "finishDialog.description",
-            { title: record.envelopeTitle, sender: record.senderName },
-          )}
-          title={t(
-            locale,
-            isApprover ? "approval.finish.title" : "finishDialog.title",
-          )}
+              ? `You are approving "${record.envelopeTitle}" from ${record.senderName}.`
+              : `You are signing "${record.envelopeTitle}" from ${record.senderName}.`
+          }
+          title={
+            isApprover
+              ? t(locale, "approval.finish.title")
+              : t(locale, "finishDialog.title")
+          }
           onClose={() => {
             if (isSubmitting) {
               return;
@@ -1477,34 +1687,38 @@ export function SigningLiveShell({
         >
           {isApprover ? (
             <p className="text-sm leading-6 text-(--secondary)">
-              {t(locale, "approval.finish.confirm")}
+              By clicking Approve, you confirm that you reviewed this document
+              and approve it. Your approval is recorded in its audit trail and
+              certificate. You place no signature on the document.
             </p>
           ) : providerSignature ? (
             <div className="grid gap-3 text-sm leading-6 text-(--secondary)">
               <p>
-                {t(
-                  locale,
-                  providerSignature.level === "qualified"
-                    ? "finishDialog.qualified"
-                    : "finishDialog.advanced",
-                )}
+                This document asks for{" "}
+                {providerSignature.level === "qualified"
+                  ? t(locale, "certificate.qualified")
+                  : t(locale, "certificate.advanced")}
+                , made with a certificate in your own name.
               </p>
               <p>
-                {t(locale, "finishDialog.providerSteps", {
-                  provider: providerSignature.providerName,
-                })}
+                Next, {providerSignature.providerName} asks you to confirm who
+                you are and to approve the signature. When it is done, you come
+                back here. By continuing, you confirm that your signature is
+                intended to be binding for this document.
               </p>
             </div>
           ) : (
             <p className="text-sm leading-6 text-(--secondary)">
-              {t(locale, "finishDialog.plainConfirm")}
+              By clicking Finish, you confirm that your electronic signature is
+              intended to be binding for this document.
             </p>
           )}
+          {needsConsentAtFinish ? disclosureConsent : null}
           {part11 ? (
             <div className="grid gap-4">
               <div className="well rounded-xl px-3.5 py-3">
                 <p className="text-xs font-semibold text-(--tertiary)">
-                  {t(locale, "finishDialog.meaningOfSignature")}
+                  Meaning of your signature
                 </p>
                 <p className="mt-0.5 text-sm font-semibold text-(--fg)">
                   {part11.meaningLabel}: {part11.meaningStatement}
@@ -1520,15 +1734,18 @@ export function SigningLiveShell({
                     setIsMeaningConfirmed(checked === true)
                   }
                 />
-                <span>{t(locale, "finishDialog.confirmMeaning")}</span>
+                <span>
+                  I confirm this meaning. My name, the date and time, and this
+                  meaning will be printed with my signature.
+                </span>
               </label>
               <p className="text-sm leading-6 text-(--secondary)">
-                {t(locale, "finishDialog.enterCredentials")}
+                Enter your account&apos;s email address and password to sign.
               </p>
               <FieldShell
                 autoComplete="username"
                 disabled={isSubmitting}
-                label={t(locale, "finishDialog.emailAddress")}
+                label="Email address"
                 name="reauth-email"
                 onChange={(event) => setReauthEmail(event.target.value)}
                 readOnly={false}
@@ -1538,7 +1755,7 @@ export function SigningLiveShell({
               <FieldShell
                 autoComplete="current-password"
                 disabled={isSubmitting}
-                label={t(locale, "finishDialog.password")}
+                label="Password"
                 name="reauth-password"
                 onChange={(event) => setReauthPassword(event.target.value)}
                 readOnly={false}
@@ -1561,85 +1778,42 @@ export function SigningLiveShell({
               }}
               variant="secondary"
             >
-              {t(locale, "finishDialog.back")}
+              Back
             </ShellButton>
             <ShellButton
-              disabled={!isReauthReady}
+              disabled={
+                !isReauthReady || (needsConsentAtFinish && !isConsentChecked)
+              }
               loading={isSubmitting}
               onClick={handleFinishSigning}
             >
               {isApprover
                 ? isSubmitting
-                  ? t(locale, "approval.approving")
-                  : t(locale, "approval.approve")
+                  ? "Approving..."
+                  : "Approve"
                 : providerSignature
                   ? isSubmitting
-                    ? t(locale, "finishDialog.preparing")
-                    : t(locale, "finishDialog.continueToProvider", {
-                        provider: providerSignature.providerName,
-                      })
+                    ? "Preparing..."
+                    : `Continue to ${providerSignature.providerName}`
                   : isSubmitting
-                    ? t(locale, "finishDialog.finishing")
-                    : t(locale, "finishDialog.finishSigning")}
+                    ? "Finishing..."
+                    : "Finish signing"}
             </ShellButton>
           </div>
         </DialogFrame>
       ) : null}
 
-      {consentedAt === null && !isDeclineDialogOpen ? (
+      {needsConsent && !consentAtFinish && !isDeclineDialogOpen ? (
         <DialogFrame
-          locale={locale}
-          description={t(
-            locale,
-            isApprover
-              ? "approval.consent.description"
-              : "consentDialog.description",
-            { sender: record.senderName, title: record.envelopeTitle },
-          )}
+          description={`${record.senderName} sent you "${record.envelopeTitle}" to ${isApprover ? "review and approve" : "sign"} electronically.`}
           onClose={() => undefined}
-          title={t(
-            locale,
-            isApprover ? "approval.consent.title" : "consentDialog.title",
-          )}
+          title={
+            isApprover
+              ? t(locale, "approval.consent.title")
+              : t(locale, "consentDialog.title")
+          }
         >
-          <div
-            lang={record.disclosure.language ?? locale}
-            className="well max-h-[45vh] space-y-4 overflow-y-auto px-4 py-4 text-sm leading-6 text-(--secondary) sm:px-5"
-          >
-            {record.disclosure.sections.map((section, index) => (
-              <section key={`${index}-${section.heading}`}>
-                {section.heading ? (
-                  <h3 className="font-bold text-(--fg)">{section.heading}</h3>
-                ) : null}
-                <p
-                  className={
-                    section.heading
-                      ? "mt-1 whitespace-pre-line"
-                      : "whitespace-pre-line"
-                  }
-                >
-                  {section.text}
-                </p>
-              </section>
-            ))}
-          </div>
-          <label className="flex items-start gap-3 text-sm leading-6 text-(--fg)">
-            <Checkbox
-              aria-label={t(locale, "consentDialog.checkboxAria")}
-              checked={isConsentChecked}
-              className="mt-1"
-              disabled={isSavingConsent}
-              onCheckedChange={(checked) =>
-                setIsConsentChecked(checked === true)
-              }
-            />
-            <span>{record.disclosure.statement}</span>
-          </label>
-          {consentError ? (
-            <div className="notice notice-danger" role="alert">
-              {consentError}
-            </div>
-          ) : null}
+          {disclosureConsent}
           <div className="flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
             <ShellButton
               disabled={isSavingConsent}
@@ -1649,14 +1823,14 @@ export function SigningLiveShell({
               }}
               variant="secondary"
             >
-              {t(locale, isApprover ? "approval.reject" : "live.decline")}
+              {isApprover ? "Reject" : "Decline"}
             </ShellButton>
             <ShellButton
               disabled={!isConsentChecked}
               loading={isSavingConsent}
               onClick={handleConsent}
             >
-              {t(locale, "consentDialog.agree")}
+              Agree and continue
             </ShellButton>
           </div>
         </DialogFrame>
@@ -1664,18 +1838,12 @@ export function SigningLiveShell({
 
       {isDeclineDialogOpen ? (
         <DialogFrame
-          locale={locale}
-          description={t(
-            locale,
+          description={`The sender (${record.senderName}) will be notified that you ${isApprover ? "rejected it" : "declined"}. This ends the envelope for everyone and cannot be undone.`}
+          title={
             isApprover
-              ? "approval.reject.description"
-              : "declineDialog.description",
-            { sender: record.senderName },
-          )}
-          title={t(
-            locale,
-            isApprover ? "approval.reject.title" : "declineDialog.title",
-          )}
+              ? t(locale, "approval.reject.title")
+              : t(locale, "declineDialog.title")
+          }
           onClose={() => {
             if (isDeclining) {
               return;
@@ -1687,12 +1855,13 @@ export function SigningLiveShell({
         >
           <label className="grid gap-1.5">
             <span className="text-[0.8125rem] font-semibold text-(--secondary)">
-              {t(locale, "declineDialog.reason")}
+              Reason (optional)
             </span>
             <Textarea
               autoFocus
               className="min-h-28"
               id="signing-decline-reason"
+              maxLength={MAX_DECLINE_REASON_LENGTH}
               name="signing-decline-reason"
               onChange={(event) => setDeclineReason(event.target.value)}
               placeholder={t(locale, "declineDialog.reasonPlaceholder")}
@@ -1713,7 +1882,7 @@ export function SigningLiveShell({
               }}
               variant="secondary"
             >
-              {t(locale, "declineDialog.cancel")}
+              Cancel
             </ShellButton>
             <ShellButton
               loading={isDeclining}
@@ -1722,10 +1891,10 @@ export function SigningLiveShell({
             >
               {isApprover
                 ? isDeclining
-                  ? t(locale, "approval.rejecting")
-                  : t(locale, "approval.reject")
+                  ? "Rejecting..."
+                  : "Reject"
                 : isDeclining
-                  ? t(locale, "declineDialog.declining")
+                  ? "Declining..."
                   : t(locale, "declineDialog.declineToSign")}
             </ShellButton>
           </div>
@@ -1737,13 +1906,13 @@ export function SigningLiveShell({
 
 function SigningToolbarStatus({
   hasLockedFields,
-  pageHasNoFields,
   locale,
+  pageHasNoFields,
   remainingFields,
 }: {
   hasLockedFields: boolean;
-  pageHasNoFields: boolean;
   locale: SignerLocale;
+  pageHasNoFields: boolean;
   remainingFields: number;
 }) {
   return (
@@ -1781,9 +1950,7 @@ function SigningToolbarStatus({
         <p className="text-[0.8125rem] font-bold leading-tight text-(--fg)">
           {remainingFields === 0
             ? t(locale, "live.readyToFinish")
-            : t(locale, "live.toolbar.manyRemaining", {
-                count: remainingFields,
-              })}
+            : `${remainingFields} required remaining`}
         </p>
         <p className="text-xs leading-tight text-(--tertiary)">
           {pageHasNoFields
@@ -1797,12 +1964,173 @@ function SigningToolbarStatus({
   );
 }
 
+function SignerFieldEditor({
+  error,
+  field,
+  onChange,
+  value,
+}: {
+  error: string | null;
+  field: SigningCurrentField;
+  onChange: (value: string) => void;
+  value: string;
+}) {
+  const box = useRef<HTMLDivElement>(null);
+  const [previewMaxPixels, setPreviewMaxPixels] = useState(14);
+  const [needsSheet, setNeedsSheet] = useState(false);
+  const [open, setOpen] = useState(false);
+  const [focused, setFocused] = useState(false);
+
+  useLayoutEffect(() => {
+    const element = box.current;
+    if (!element) return;
+
+    const mobile = window.matchMedia("(pointer: coarse), (max-width: 767px)");
+    const update = () => {
+      const { height, width } = element.getBoundingClientRect();
+      // Allow 24 by 80 pixels inside the mobile field's 1px border.
+      setPreviewMaxPixels(mobile.matches ? 16 : 14);
+      setNeedsSheet(mobile.matches && (height < 26 || width < 82));
+    };
+
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    mobile.addEventListener("change", update);
+    return () => {
+      observer.disconnect();
+      mobile.removeEventListener("change", update);
+    };
+  }, []);
+
+  const label = getFieldLabel(field);
+  const id = `signing-field-${field.id}`;
+  const dropdown = field.type === "dropdown";
+  const placeholder = dropdown
+    ? field.required
+      ? "Choose one"
+      : "No answer"
+    : field.type === "number"
+      ? "Number"
+      : label;
+  const preview = (
+    <FittedFieldText
+      aria-hidden
+      className={`pointer-events-none absolute inset-0 flex items-center whitespace-nowrap px-1 leading-none ${dropdown ? "pr-5" : ""} ${value ? "text-(--fg)" : "text-(--secondary)"}`}
+      maxPixels={previewMaxPixels}
+      text={value || (shouldShowInlineFieldLabel(field) ? placeholder : "")}
+    />
+  );
+  const control = {
+    "aria-describedby": error ? `${id}-error` : undefined,
+    "aria-invalid": error ? true : undefined,
+    "aria-label": label,
+    className: open
+      ? "field-input min-h-[48px] text-[16px] leading-5"
+      : `block h-full w-full appearance-none border-none bg-transparent py-0 text-sm outline-none pointer-coarse:text-[16px] max-[768px]:text-[16px] ${dropdown ? "cursor-pointer bg-size-[0.75rem] bg-position-[right_0.25rem_center] pr-5 pl-1.5" : "px-2 placeholder:text-(--placeholder) pointer-coarse:px-1 max-[768px]:px-1"} ${!focused ? "text-transparent" : dropdown && !value ? "text-(--secondary)" : "text-(--fg)"}`,
+    id,
+    name: id,
+    onBlur: () => setFocused(false),
+    onFocus: () => setFocused(!open),
+    value,
+  };
+  const editor = dropdown ? (
+    <select {...control} onChange={(event) => onChange(event.target.value)}>
+      <option value="">{placeholder}</option>
+      {(field.options ?? []).map((option) => (
+        <option key={option} value={option}>
+          {option}
+        </option>
+      ))}
+    </select>
+  ) : (
+    <input
+      {...control}
+      autoComplete={field.type === "number" ? "off" : undefined}
+      inputMode={field.type === "number" ? "decimal" : undefined}
+      onChange={(event) => onChange(event.target.value)}
+      onKeyDown={(event) => {
+        if (open && event.key === "Enter" && !event.nativeEvent.isComposing) {
+          event.preventDefault();
+          setOpen(false);
+        }
+      }}
+      placeholder={
+        open || (focused && shouldShowInlineFieldLabel(field))
+          ? placeholder
+          : ""
+      }
+    />
+  );
+
+  return (
+    <div
+      className={`field-box absolute z-2 overflow-hidden rounded-[0.375rem] border-2 focus-within:bg-white pointer-coarse:border max-[768px]:border ${
+        error
+          ? "border-(--danger) bg-(--danger-soft)"
+          : "border-(--accent) bg-[rgb(var(--accent-rgb)/0.07)]"
+      }`}
+      data-signing-field="true"
+      ref={box}
+      style={getFieldFrame(field)}
+      title={error ?? undefined}
+    >
+      {/* Keep the current editor mounted until inline blur or dialog close. */}
+      {open || (needsSheet && !focused) ? (
+        <button
+          aria-describedby={error ? `${id}-error` : undefined}
+          aria-haspopup="dialog"
+          aria-label={value ? `${label}: ${value}` : label}
+          className="block h-full w-full text-left"
+          onClick={(event) => {
+            // Safari does not focus tapped buttons. Capture it for DialogFrame,
+            // then focus the mounted control while the tap is still active.
+            event.currentTarget.focus();
+            flushSync(() => setOpen(true));
+            document.getElementById(id)?.focus();
+          }}
+          type="button"
+        >
+          {preview}
+          {dropdown && (
+            <ChevronDownIcon
+              aria-hidden
+              className="absolute top-1/2 right-1 size-3 max-h-full -translate-y-1/2"
+            />
+          )}
+        </button>
+      ) : (
+        <>
+          {editor}
+          {!focused && preview}
+        </>
+      )}
+      {/* Mounted in both modes, so the phone button announces the error too. */}
+      {error && (
+        <span className="sr-only" id={`${id}-error`}>
+          {error}
+        </span>
+      )}
+      {open && (
+        <DialogFrame
+          description={error ?? (field.required ? "Required" : "Optional")}
+          fallbackFocusId={id}
+          onClose={() => setOpen(false)}
+          title={label}
+        >
+          {editor}
+          <ShellButton onClick={() => setOpen(false)}>Done</ShellButton>
+        </DialogFrame>
+      )}
+    </div>
+  );
+}
+
 function CurrentSignerField({
   checkboxValue,
   field,
   isInvalid,
-  localDateLabel,
-  locale,
+  localDateLabels,
   onCheckboxChange,
   onSignatureClick,
   onTextChange,
@@ -1815,8 +2143,7 @@ function CurrentSignerField({
   field: SigningCurrentField;
   /** True for a number field holding something that is not a number. */
   isInvalid: boolean;
-  localDateLabel: string;
-  locale: SignerLocale;
+  localDateLabels: Record<DateFormat, string>;
   onCheckboxChange: (checked: boolean) => void;
   onSignatureClick: () => void;
   onTextChange: (value: string) => void;
@@ -1828,14 +2155,12 @@ function CurrentSignerField({
   tooLongMessage?: string | null;
 }) {
   const frame = getFieldFrame(field);
-  const showInlineLabel = shouldShowInlineFieldLabel(field);
-  const showInlineValue = shouldShowInlineFieldValue(field);
 
   if (field.type === "signature" || field.type === "initials") {
     return (
       <button
-        aria-label={getSummaryLabel(field, locale)}
-        className={`absolute z-2 overflow-hidden rounded-[0.375rem] border-2 border-(--accent) text-(--accent-ink) transition ${
+        aria-label={getSummaryLabel(field)}
+        className={`field-box absolute z-2 overflow-hidden rounded-[0.375rem] border-2 border-(--accent) text-(--accent-ink) transition ${
           signatureEntry?.value
             ? "bg-[rgb(var(--accent-rgb)/0.10)]"
             : "bg-[rgb(var(--accent-rgb)/0.07)] hover:bg-[rgb(var(--accent-rgb)/0.16)]"
@@ -1850,39 +2175,32 @@ function CurrentSignerField({
           signatureEntry.imageDataUrl ? (
             <span className="relative block h-full w-full">
               <Image
-                alt={t(
-                  locale,
-                  field.type === "initials"
-                    ? "modal.initialsPreviewAlt"
-                    : "modal.signaturePreviewAlt",
-                )}
+                alt={`${field.type === "initials" ? "Initials" : "Signature"} preview`}
                 className="object-contain p-1"
                 fill
                 src={signatureEntry.imageDataUrl}
                 unoptimized
               />
             </span>
-          ) : signatureEntry?.value && showInlineValue ? (
-            <span
-              className="block max-w-full truncate px-1 text-sm"
+          ) : signatureEntry?.value ? (
+            <FittedFieldText
+              className="block max-w-full truncate px-1"
+              maxPixels={signatureEntry.inputMethod === "typed" ? 17 : 14}
               style={{
                 fontFamily:
                   signatureEntry.inputMethod === "typed"
                     ? typedSignatureFont
                     : undefined,
-                fontSize:
-                  signatureEntry.inputMethod === "typed"
-                    ? "1.05rem"
-                    : undefined,
               }}
-            >
-              {signatureEntry.value}
-            </span>
-          ) : showInlineLabel ? (
-            <span className="block max-w-full truncate px-1 text-xs font-bold">
-              {getCanvasFieldLabel(field, locale)}
-            </span>
-          ) : null}
+              text={signatureEntry.value}
+            />
+          ) : (
+            <FittedFieldText
+              className="block max-w-full truncate px-1 font-bold"
+              maxPixels={12}
+              text={getCanvasFieldLabel(field)}
+            />
+          )}
         </span>
       </button>
     );
@@ -1890,104 +2208,40 @@ function CurrentSignerField({
 
   // Filled in for the signer: the day they sign, or their name.
   if (field.type === "date" || field.type === "name") {
-    return (
-      <div
-        className="absolute z-2 overflow-hidden rounded-[0.375rem] border border-(--border-strong) bg-white/92 text-sm text-(--fg)"
-        data-signing-field="true"
-        style={frame}
-      >
-        {showInlineValue ? (
-          <p className="flex h-full items-center truncate px-2 text-[12px] font-semibold">
-            {field.type === "date" ? localDateLabel : signerName}
-          </p>
-        ) : null}
-      </div>
-    );
-  }
+    const value =
+      field.type === "date"
+        ? localDateLabels[field.dateFormat ?? "date"]
+        : signerName;
 
-  if (field.type === "text") {
+    // One line, made smaller if need be, as the signed PDF stamps it.
     return (
       <div
-        className={`absolute z-2 overflow-hidden rounded-[0.375rem] border-2 focus-within:bg-white ${
-          tooLongMessage
-            ? "border-(--danger) bg-(--danger-soft)"
-            : "border-(--accent) bg-[rgb(var(--accent-rgb)/0.07)]"
-        }`}
+        className="field-box absolute z-2 overflow-hidden rounded-[0.375rem] border border-(--border-strong) bg-white/92 text-(--fg)"
         data-signing-field="true"
         style={frame}
-        title={tooLongMessage ?? undefined}
       >
-        <input
-          aria-invalid={tooLongMessage ? true : undefined}
-          aria-label={getFieldLabel(field, locale)}
-          className="h-full w-full border-none bg-transparent px-2 text-sm text-(--fg) outline-none placeholder:text-(--placeholder)"
-          id={`signing-field-${field.id}`}
-          name={`signing-field-${field.id}`}
-          onChange={(event) => onTextChange(event.target.value)}
-          placeholder={showInlineLabel ? getFieldLabel(field, locale) : ""}
-          value={textValue}
+        <FittedFieldText
+          as="p"
+          className="flex h-full items-center justify-center px-1.5 font-semibold whitespace-nowrap"
+          maxPixels={12}
+          text={value}
         />
       </div>
     );
   }
 
-  if (field.type === "number") {
+  if (
+    field.type === "text" ||
+    field.type === "number" ||
+    field.type === "dropdown"
+  ) {
     return (
-      <div
-        className={`absolute z-2 overflow-hidden rounded-[0.375rem] border-2 focus-within:bg-white ${
-          isInvalid
-            ? "border-(--danger) bg-(--danger-soft)"
-            : "border-(--accent) bg-[rgb(var(--accent-rgb)/0.07)]"
-        }`}
-        data-signing-field="true"
-        style={frame}
-        title={isInvalid ? t(locale, "error.numberEntry") : undefined}
-      >
-        <input
-          aria-invalid={isInvalid ? true : undefined}
-          aria-label={getFieldLabel(field, locale)}
-          autoComplete="off"
-          className="h-full w-full border-none bg-transparent px-2 text-sm text-(--fg) outline-none placeholder:text-(--placeholder)"
-          id={`signing-field-${field.id}`}
-          inputMode="decimal"
-          name={`signing-field-${field.id}`}
-          onChange={(event) => onTextChange(event.target.value)}
-          placeholder={showInlineLabel ? t(locale, "field.canvas.number") : ""}
-          value={textValue}
-        />
-      </div>
-    );
-  }
-
-  if (field.type === "dropdown") {
-    return (
-      <div
-        className="absolute z-2 overflow-hidden rounded-[0.375rem] border-2 border-(--accent) bg-[rgb(var(--accent-rgb)/0.07)] focus-within:bg-white"
-        data-signing-field="true"
-        style={frame}
-      >
-        <select
-          aria-label={getFieldLabel(field, locale)}
-          className={`h-full w-full cursor-pointer border-none bg-transparent bg-size-[0.75rem] bg-position-[right_0.25rem_center] pr-5 pl-1.5 text-sm outline-none ${
-            textValue ? "text-(--fg)" : "text-(--secondary)"
-          }`}
-          id={`signing-field-${field.id}`}
-          name={`signing-field-${field.id}`}
-          onChange={(event) => onTextChange(event.target.value)}
-          value={textValue}
-        >
-          <option value="">
-            {field.required
-              ? t(locale, "live.chooseOne")
-              : t(locale, "live.noAnswer")}
-          </option>
-          {(field.options ?? []).map((option) => (
-            <option key={option} value={option}>
-              {option}
-            </option>
-          ))}
-        </select>
-      </div>
+      <SignerFieldEditor
+        field={field}
+        error={tooLongMessage ?? (isInvalid ? NUMBER_ENTRY_MESSAGE : null)}
+        onChange={onTextChange}
+        value={textValue}
+      />
     );
   }
 
@@ -1995,7 +2249,7 @@ function CurrentSignerField({
     return (
       <button
         aria-checked={checkboxValue}
-        aria-label={getFieldLabel(field, locale)}
+        aria-label={getFieldLabel(field)}
         className={`absolute z-2 flex items-center justify-center rounded-full border-2 border-(--accent) text-(--accent-ink) transition ${
           checkboxValue
             ? "bg-[rgb(var(--accent-rgb)/0.14)]"
@@ -2019,11 +2273,24 @@ function CurrentSignerField({
     );
   }
 
+  const groupRule = isGroupedCheckbox(field)
+    ? describeSelectionRule(
+        field.selectionRule ?? "at_least",
+        field.selectionCount,
+      )
+    : null;
+
   return (
     <button
-      aria-label={getFieldLabel(field, locale)}
+      aria-label={
+        groupRule
+          ? `${getFieldLabel(field)}. ${groupRule}`
+          : getFieldLabel(field)
+      }
       aria-pressed={checkboxValue}
-      className={`absolute z-2 flex items-center justify-center rounded-[0.25rem] border-2 border-(--accent) text-(--accent-ink) transition ${
+      className={`absolute z-2 flex items-center justify-center rounded-[0.25rem] border-2 ${
+        isInvalid ? "border-(--danger)" : "border-(--accent)"
+      } text-(--accent-ink) transition ${
         checkboxValue
           ? "bg-[rgb(var(--accent-rgb)/0.14)]"
           : "bg-white hover:bg-[rgb(var(--accent-rgb)/0.10)]"
@@ -2031,6 +2298,7 @@ function CurrentSignerField({
       data-signing-field="true"
       onClick={() => onCheckboxChange(!checkboxValue)}
       style={frame}
+      title={groupRule ?? undefined}
       type="button"
     >
       {checkboxValue ? (
@@ -2053,16 +2321,8 @@ function CurrentSignerField({
   );
 }
 
-function VisibleFieldStamp({
-  field,
-  locale,
-}: {
-  field: SigningVisibleField;
-  locale: SignerLocale;
-}) {
+function VisibleFieldStamp({ field }: { field: SigningVisibleField }) {
   const frame = getFieldFrame(field);
-  const showInlineLabel = shouldShowInlineFieldLabel(field);
-  const showInlineValue = shouldShowInlineFieldValue(field);
 
   if (field.type === "radio") {
     return (
@@ -2119,15 +2379,7 @@ function VisibleFieldStamp({
         style={frame}
       >
         <Image
-          alt={t(locale, "modal.completedAlt", {
-            fieldType: t(
-              locale,
-              field.type === "initials"
-                ? "field.noun.initials"
-                : "field.noun.signature",
-            ),
-            signer: field.signerName,
-          })}
+          alt={`${field.signerName} completed ${field.type}`}
           className="object-contain"
           fill
           src={field.imageDataUrl}
@@ -2137,42 +2389,43 @@ function VisibleFieldStamp({
     );
   }
 
+  const visibleValue = getVisibleFieldValue(field);
+  const isTypedSignature =
+    field.inputMethod === "typed" &&
+    (field.type === "signature" || field.type === "initials");
+
   return (
     <div
-      className="pointer-events-none absolute z-1 overflow-hidden rounded-[0.375rem] border border-(--border-strong) bg-[rgba(28,29,43,0.03)] text-(--secondary)"
+      className="field-box pointer-events-none absolute z-1 overflow-hidden rounded-[0.375rem] border border-(--border-strong) bg-[rgba(28,29,43,0.03)] text-(--secondary)"
       data-signing-field="true"
       style={frame}
     >
       <div className="flex h-full w-full items-center overflow-hidden px-1">
-        {showInlineValue ? (
-          <p
-            className={`truncate ${
-              showInlineLabel ? "text-[12px]" : "w-full text-center text-[11px]"
-            } font-medium`}
-            style={{
-              fontFamily:
-                field.inputMethod === "typed" &&
-                (field.type === "signature" || field.type === "initials")
-                  ? typedSignatureFont
-                  : undefined,
-              fontSize:
-                field.inputMethod === "typed" &&
-                (field.type === "signature" || field.type === "initials")
-                  ? "1rem"
-                  : undefined,
-            }}
-          >
-            {getVisibleFieldValue(field, locale)}
-          </p>
-        ) : showInlineLabel ? (
-          <p className="w-full truncate text-center text-[11px] font-semibold text-(--tertiary)">
-            {getCanvasFieldLabel(field, locale)}
-          </p>
-        ) : null}
+        {/* Centred like the signed PDF stamps them. */}
+        <FittedFieldText
+          as="p"
+          className={`truncate font-medium ${
+            field.type === "date" || field.type === "name" || isTypedSignature
+              ? "w-full text-center"
+              : ""
+          }`}
+          maxPixels={isTypedSignature ? 16 : 12}
+          style={{
+            fontFamily: isTypedSignature ? typedSignatureFont : undefined,
+          }}
+          text={visibleValue}
+        />
       </div>
     </div>
   );
 }
+
+const signatureModeTabsPrimitives: SignatureModeTabsPrimitives = {
+  Content: TabsContent,
+  List: TabsList,
+  Root: Tabs,
+  Trigger: TabsTrigger,
+};
 
 function SignatureModal({
   existingEntry,
@@ -2183,7 +2436,9 @@ function SignatureModal({
   onClearDrawnSignature,
   onClose,
   onModeChange,
+  savedSignature,
   signatureMode,
+  canRememberSignature,
   signerName,
 }: {
   existingEntry?: SignatureEntry;
@@ -2193,17 +2448,46 @@ function SignatureModal({
   onApply: (entry: SignatureEntry) => void;
   onClearDrawnSignature: () => void;
   onClose: () => void;
-  onModeChange: (mode: "drawn" | "typed") => void;
-  signatureMode: "drawn" | "typed";
+  onModeChange: (mode: SignatureMode) => void;
+  savedSignature: string | null;
+  signatureMode: SignatureMode;
+  canRememberSignature: boolean;
   signerName: string;
 }) {
   const [drawnSignatureDataUrl, setDrawnSignatureDataUrl] = useState<
     string | null
   >(
-    existingEntry?.inputMethod === "drawn"
-      ? (existingEntry.imageDataUrl ?? null)
+    entryMode(existingEntry) === "drawn"
+      ? (existingEntry?.imageDataUrl ?? null)
       : null,
   );
+  const [uploadedSignatureDataUrl, setUploadedSignatureDataUrl] = useState<
+    string | null
+  >(
+    entryMode(existingEntry) === "uploaded"
+      ? (existingEntry?.imageDataUrl ?? null)
+      : null,
+  );
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [rememberSignature, setRememberSignature] = useState(
+    existingEntry?.remember ?? false,
+  );
+  const [isConverting, setIsConverting] = useState(false);
+  // Only the latest file chosen may become the uploaded image.
+  const uploadRequestRef = useRef(0);
+  const imageForMode =
+    signatureMode === "drawn"
+      ? drawnSignatureDataUrl
+      : signatureMode === "uploaded"
+        ? uploadedSignatureDataUrl
+        : signatureMode === "saved"
+          ? savedSignature
+          : null;
+  // Initials stay typed or drawn; one full signature is kept per address.
+  const canRemember =
+    canRememberSignature &&
+    fieldType === "signature" &&
+    (signatureMode === "drawn" || signatureMode === "uploaded");
   const [typedSignatureValue, setTypedSignatureValue] = useState(() => {
     if (existingEntry?.inputMethod === "typed" && existingEntry.value.trim()) {
       return existingEntry.value;
@@ -2218,22 +2502,70 @@ function SignatureModal({
   const drawPreviewMessage =
     drawnSignatureVersion === 0
       ? t(locale, "modal.drawPrompt")
-      : drawnSignatureVersion === 1
-        ? t(locale, "live.canvasClearedOne")
-        : t(locale, "live.canvasClearedMany", {
-            count: drawnSignatureVersion,
-          });
-  const typedPlaceholder = t(
-    locale,
-    fieldType === "initials"
-      ? "modal.typeInitialsPlaceholder"
-      : "modal.typeSignaturePlaceholder",
-  );
+      : `Canvas cleared ${drawnSignatureVersion} time${drawnSignatureVersion === 1 ? "" : "s"}`;
+  const typedPlaceholder =
+    fieldType === "initials" ? "Type your initials" : "Type your signature";
   const normalizedTypedSignatureValue = typedSignatureValue.trim();
   const canApply =
-    signatureMode === "typed"
+    !isConverting &&
+    (signatureMode === "typed"
       ? normalizedTypedSignatureValue.length > 0
-      : Boolean(drawnSignatureDataUrl);
+      : Boolean(imageForMode));
+
+  async function handleUpload(file: File | undefined) {
+    if (!file) {
+      return;
+    }
+
+    const request = ++uploadRequestRef.current;
+
+    setUploadError(null);
+    setUploadedSignatureDataUrl(null);
+    setIsConverting(true);
+
+    try {
+      const dataUrl = await signatureImageFromFile(file);
+
+      if (request === uploadRequestRef.current) {
+        setUploadedSignatureDataUrl(dataUrl);
+      }
+    } catch (error) {
+      if (request === uploadRequestRef.current) {
+        setUploadError(
+          error instanceof SignatureImageError
+            ? error.message
+            : "We couldn't read this image. Choose another file.",
+        );
+      }
+    } finally {
+      if (request === uploadRequestRef.current) {
+        setIsConverting(false);
+      }
+    }
+  }
+
+  function handleApply() {
+    if (signatureMode === "typed") {
+      onApply({
+        imageDataUrl: null,
+        inputMethod: "typed",
+        value: normalizedTypedSignatureValue,
+      });
+      return;
+    }
+
+    if (!imageForMode) {
+      return;
+    }
+
+    onApply({
+      imageDataUrl: imageForMode,
+      imageSource: signatureMode,
+      inputMethod: "drawn",
+      remember: canRemember && rememberSignature,
+      value: fieldType === "initials" ? "Drawn initials" : "Drawn signature",
+    });
+  }
 
   function handleTypedSignatureValueChange(value: string) {
     if (fieldType === "initials") {
@@ -2246,129 +2578,150 @@ function SignatureModal({
 
   return (
     <DialogFrame
-      locale={locale}
       description={t(locale, "modal.description")}
-      title={t(
-        locale,
-        fieldType === "initials" ? "modal.addInitials" : "modal.addSignature",
-      )}
+      title={
+        fieldType === "initials" ? "Add your initials" : "Add your signature"
+      }
       onClose={onClose}
     >
-      <Tabs
-        className="gap-4"
-        onValueChange={(value) => onModeChange(value as "typed" | "drawn")}
-        value={signatureMode}
-      >
-        <TabsList className="segmented flex h-auto w-full p-1 group-data-horizontal/tabs:h-auto">
-          <TabsTrigger
-            className="segmented-item h-auto min-h-10 flex-1 data-active:bg-white data-active:text-(--fg) data-active:shadow-[0_1px_3px_rgba(28,29,43,0.12)] after:hidden"
-            value="typed"
-          >
-            {t(locale, "modal.typeTab")}
-          </TabsTrigger>
-          <TabsTrigger
-            className="segmented-item h-auto min-h-10 flex-1 data-active:bg-white data-active:text-(--fg) data-active:shadow-[0_1px_3px_rgba(28,29,43,0.12)] after:hidden"
-            value="drawn"
-          >
-            {t(locale, "modal.drawTab")}
-          </TabsTrigger>
-        </TabsList>
-      </Tabs>
-
-      {signatureMode === "typed" ? (
-        <div className="space-y-4">
-          <label className="grid gap-1.5">
-            <span className="text-[0.8125rem] font-semibold text-(--secondary)">
-              {fieldType === "initials"
-                ? t(locale, "modal.typeInitials")
-                : t(locale, "modal.typeSignature")}
-            </span>
-            <input
-              autoFocus
-              className="field-input"
-              id={`signature-modal-${fieldType}`}
-              maxLength={fieldType === "initials" ? 4 : 80}
-              name={`signature-modal-${fieldType}`}
-              onChange={(event) =>
-                handleTypedSignatureValueChange(event.target.value)
-              }
-              placeholder={typedPlaceholder}
-              value={typedSignatureValue}
+      <SignatureModeTabs
+        drawnPanel={
+          <>
+            <SignatureDrawCanvas
+              emptyMessage={drawPreviewMessage}
+              locale={locale}
+              // The canvas unmounts while the Type tab is shown, so it is seeded
+              // from the drawing that Apply would use, never a stale one.
+              initialDataUrl={drawnSignatureDataUrl}
+              key={drawnSignatureVersion}
+              onChange={setDrawnSignatureDataUrl}
             />
-          </label>
+            <div className="mt-2 flex justify-end">
+              <ShellButton
+                className="min-h-10 px-4 text-sm"
+                onClick={() => {
+                  setDrawnSignatureDataUrl(null);
+                  onClearDrawnSignature();
+                }}
+                variant="ghost"
+              >
+                Clear
+              </ShellButton>
+            </div>
+          </>
+        }
+        mode={signatureMode}
+        onModeChange={(mode) => {
+          setUploadError(null);
+          onModeChange(mode);
+        }}
+        primitives={signatureModeTabsPrimitives}
+        savedPanel={
+          savedSignature && fieldType === "signature" ? (
+            <>
+              <div className="flex h-[220px] items-center justify-center rounded-xl border-2 border-dashed border-(--border-strong) bg-white p-4">
+                {/* eslint-disable-next-line @next/next/no-img-element -- a data URL from this page */}
+                <img
+                  alt="Your saved signature"
+                  className="max-h-full max-w-full object-contain"
+                  src={savedSignature}
+                />
+              </div>
+              <p className="text-xs text-(--tertiary)">
+                Kept from your last signature for this email address.
+              </p>
+            </>
+          ) : undefined
+        }
+        uploadedPanel={
+          <>
+            <div className="flex h-[220px] items-center justify-center rounded-xl border-2 border-dashed border-(--border-strong) bg-white p-4">
+              {uploadedSignatureDataUrl ? (
+                // eslint-disable-next-line @next/next/no-img-element -- a data URL made in this browser
+                <img
+                  alt="Uploaded signature"
+                  className="max-h-full max-w-full object-contain"
+                  src={uploadedSignatureDataUrl}
+                />
+              ) : (
+                <p className="text-center text-sm text-(--tertiary)">
+                  A photo or scan of your signature, dark ink on light paper
+                </p>
+              )}
+            </div>
+            <label className="block">
+              <span className="sr-only">Choose a signature image</span>
+              <input
+                accept="image/png,image/jpeg,image/webp"
+                className="block w-full text-sm text-(--secondary) file:mr-3 file:rounded-lg file:border-0 file:bg-(--surface-strong) file:px-3 file:py-2 file:text-sm file:font-semibold"
+                onChange={(event) => void handleUpload(event.target.files?.[0])}
+                type="file"
+              />
+            </label>
+          </>
+        }
+        typedPanel={
+          <>
+            <label className="grid gap-1.5">
+              <span className="text-[0.8125rem] font-semibold text-(--secondary)">
+                {fieldType === "initials" ? "Type initials" : "Type signature"}
+              </span>
+              <input
+                autoFocus
+                className="field-input"
+                id={`signature-modal-${fieldType}`}
+                maxLength={fieldType === "initials" ? 4 : 80}
+                name={`signature-modal-${fieldType}`}
+                onChange={(event) =>
+                  handleTypedSignatureValueChange(event.target.value)
+                }
+                placeholder={typedPlaceholder}
+                value={typedSignatureValue}
+              />
+            </label>
 
-          <div className="well px-6 py-8 text-center">
-            <p
-              className={`text-[40px] leading-none sm:text-[52px] ${
-                normalizedTypedSignatureValue
-                  ? "text-(--fg)"
-                  : "text-(--placeholder)"
-              }`}
-              style={{ fontFamily: typedSignatureFont }}
-            >
-              {normalizedTypedSignatureValue || typedPlaceholder}
-            </p>
-            <p className="mt-4 text-xs font-medium text-(--tertiary)">
-              {t(locale, "modal.rendered")}
-            </p>
-          </div>
-        </div>
-      ) : (
-        <div className="well p-3">
-          <SignatureDrawCanvas
-            emptyMessage={drawPreviewMessage}
-            // The canvas unmounts while the Type tab is shown, so it is seeded
-            // from the drawing that Apply would use, never a stale one.
-            initialDataUrl={drawnSignatureDataUrl}
-            key={drawnSignatureVersion}
-            locale={locale}
-            onChange={setDrawnSignatureDataUrl}
+            <div className="well px-6 py-8 text-center">
+              <p
+                className={`text-[40px] leading-none sm:text-[52px] ${
+                  normalizedTypedSignatureValue
+                    ? "text-(--fg)"
+                    : "text-(--placeholder)"
+                }`}
+                style={{ fontFamily: typedSignatureFont }}
+              >
+                {normalizedTypedSignatureValue || typedPlaceholder}
+              </p>
+              <p className="mt-4 text-xs font-medium text-(--tertiary)">
+                Rendered in signature style
+              </p>
+            </div>
+          </>
+        }
+      />
+
+      {canRemember ? (
+        <label className="flex items-center gap-2 text-sm text-(--secondary)">
+          <input
+            checked={rememberSignature}
+            onChange={(event) => setRememberSignature(event.target.checked)}
+            type="checkbox"
           />
-          <div className="mt-2 flex justify-end">
-            <ShellButton
-              className="min-h-10 px-4 text-sm"
-              onClick={() => {
-                setDrawnSignatureDataUrl(null);
-                onClearDrawnSignature();
-              }}
-              variant="ghost"
-            >
-              {t(locale, "modal.clear")}
-            </ShellButton>
-          </div>
-        </div>
-      )}
+          Save this signature to my account
+        </label>
+      ) : null}
+
+      {uploadError ? (
+        <p className="notice notice-warning" role="alert">
+          {uploadError}
+        </p>
+      ) : null}
 
       <div className="flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
         <ShellButton onClick={onClose} variant="secondary">
-          {t(locale, "modal.cancel")}
+          Cancel
         </ShellButton>
-        <ShellButton
-          disabled={!canApply}
-          onClick={() =>
-            onApply(
-              signatureMode === "drawn"
-                ? {
-                    imageDataUrl: drawnSignatureDataUrl,
-                    inputMethod: "drawn",
-                    value: t(
-                      locale,
-                      fieldType === "initials"
-                        ? "modal.drawnInitials"
-                        : "modal.drawnSignature",
-                    ),
-                  }
-                : {
-                    imageDataUrl: null,
-                    inputMethod: "typed",
-                    value: normalizedTypedSignatureValue,
-                  },
-            )
-          }
-        >
-          {fieldType === "initials"
-            ? t(locale, "modal.applyInitials")
-            : t(locale, "modal.applySignature")}
+        <ShellButton disabled={!canApply} onClick={handleApply}>
+          {fieldType === "initials" ? "Apply initials" : "Apply signature"}
         </ShellButton>
       </div>
     </DialogFrame>
@@ -2565,15 +2918,15 @@ function SignatureDrawCanvas({
 }
 
 function DialogFrame({
-  locale,
   children,
   description,
+  fallbackFocusId,
   onClose,
   title,
 }: {
-  locale: SignerLocale;
   children: ReactNode;
   description: string;
+  fallbackFocusId?: string;
   onClose: () => void;
   title: string;
 }) {
@@ -2589,7 +2942,6 @@ function DialogFrame({
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent
-        lang={locale}
         className="max-h-[calc(100dvh-2rem)] max-w-[600px] overflow-y-auto p-0"
         onCloseAutoFocus={(event) => {
           if (
@@ -2599,6 +2951,13 @@ function DialogFrame({
           ) {
             event.preventDefault();
             returnFocusTarget.focus();
+          } else if (fallbackFocusId) {
+            // A resize can replace the trigger with an inline editor.
+            const editor = document.getElementById(fallbackFocusId);
+            if (editor) {
+              event.preventDefault();
+              editor.focus();
+            }
           }
         }}
         showCloseButton={false}
@@ -2621,14 +2980,12 @@ function FieldStatusRow({
   isComplete,
   isInvalid,
   label,
-  locale,
   value,
 }: {
   isComplete: boolean;
   /** Filled in, but with something the field cannot take. */
   isInvalid: boolean;
   label: string;
-  locale: SignerLocale;
   value: string;
 }) {
   return (
@@ -2648,11 +3005,7 @@ function FieldStatusRow({
               : "pill-accent"
         }`}
       >
-        {isInvalid
-          ? t(locale, "pills.fixThis")
-          : isComplete
-            ? t(locale, "pills.complete")
-            : t(locale, "pills.required")}
+        {isInvalid ? "Fix this" : isComplete ? "Complete" : "Required"}
       </span>
     </div>
   );
